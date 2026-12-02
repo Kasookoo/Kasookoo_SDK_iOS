@@ -14,7 +14,10 @@ import AVFoundation
 /// `NotificationService` implements this to receive CallKit callbacks.
 internal protocol CallKitProviderDelegate: AnyObject, Sendable {
     func callKitDidAnswerCall(uuid: UUID) async
-    func callKitDidEndCall(uuid: UUID) async
+    /// `callId` and `info` are captured before the mapping is removed, so the
+    /// delegate can still act on the call. `info` is nil for calls the SDK
+    /// reported itself (outgoing calls and calls accepted in the app).
+    func callKitDidEndCall(uuid: UUID, callId: String?, info: IncomingCallInfo?) async
     func callKitDidSetMuted(uuid: UUID, muted: Bool) async
     func callKitDidSetHeld(uuid: UUID, held: Bool) async
     func callKitDidPlayDTMF(uuid: UUID, digits: String) async
@@ -41,6 +44,14 @@ internal final class CallKitProvider: NSObject, @unchecked Sendable {
     private var callIdToUUID: [String: UUID] = [:]
     private var uuidToCallId: [UUID: String] = [:]
     private var callInfoByUUID: [UUID: IncomingCallInfo] = [:]
+    /// Calls reported through `CXStartCallAction` (outgoing calls and calls
+    /// accepted inside the app). Value: whether the start transaction finished.
+    private var startedCallReady: [UUID: Bool] = [:]
+    /// Started calls whose media has connected.
+    private var connectedUUIDs: Set<UUID> = []
+    /// Last mute state known to CallKit, per call. Used to avoid echo loops
+    /// between the system mute button and the app's own mute button.
+    private var mutedByUUID: [UUID: Bool] = [:]
     private weak var delegate: CallKitProviderDelegate?
     
     // MARK: - Init
@@ -104,6 +115,51 @@ internal final class CallKitProvider: NSObject, @unchecked Sendable {
         }
         uuidToCallId.removeValue(forKey: uuid)
         callInfoByUUID.removeValue(forKey: uuid)
+        startedCallReady.removeValue(forKey: uuid)
+        connectedUUIDs.remove(uuid)
+        mutedByUUID.removeValue(forKey: uuid)
+    }
+    
+    /// Reserves a UUID for a call the SDK is about to start in CallKit.
+    /// Returns nil when the call is already known to CallKit.
+    private func reserveStartedCall(callId: String) -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard callIdToUUID[callId] == nil else { return nil }
+        let uuid = UUID()
+        callIdToUUID[callId] = uuid
+        uuidToCallId[uuid] = callId
+        startedCallReady[uuid] = false
+        return uuid
+    }
+    
+    /// Marks the start transaction finished. Returns whether the call is still
+    /// mapped and whether it has already connected.
+    private func markStartedCallReady(_ uuid: UUID) -> (mapped: Bool, connected: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard uuidToCallId[uuid] != nil else { return (false, false) }
+        startedCallReady[uuid] = true
+        return (true, connectedUUIDs.contains(uuid))
+    }
+    
+    /// Records that a started call connected. Returns true when CallKit
+    /// should be told now (first time, and the start transaction is done).
+    private func markStartedCallConnected(_ uuid: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let ready = startedCallReady[uuid], !connectedUUIDs.contains(uuid) else { return false }
+        connectedUUIDs.insert(uuid)
+        return ready
+    }
+    
+    /// Stores the mute state and returns whether it changed.
+    private func updateMuted(_ uuid: UUID, muted: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = mutedByUUID[uuid] ?? false
+        mutedByUUID[uuid] = muted
+        return previous != muted
     }
     
     private func clearAllMappings() {
@@ -112,6 +168,9 @@ internal final class CallKitProvider: NSObject, @unchecked Sendable {
         callIdToUUID.removeAll()
         uuidToCallId.removeAll()
         callInfoByUUID.removeAll()
+        startedCallReady.removeAll()
+        connectedUUIDs.removeAll()
+        mutedByUUID.removeAll()
     }
     
     private func setDelegateInternal(_ delegate: CallKitProviderDelegate?) {
@@ -223,7 +282,88 @@ internal final class CallKitProvider: NSObject, @unchecked Sendable {
         removeMapping(uuid: uuid)
     }
     
+    // MARK: - Active Calls (outgoing and accepted in the app)
+    
+    /// Reports a call that did not arrive through CallKit's incoming-call UI:
+    /// an outgoing call, or an incoming call accepted inside the app. iOS then
+    /// shows the call in the status bar and on the lock screen, with native
+    /// mute and end controls. Does nothing if the call is already reported.
+    ///
+    /// - Parameter isStillLive: checked after the system accepts the call; a
+    ///   call that ended meanwhile is removed from CallKit at once.
+    func reportActiveCall(
+        callId: String,
+        remote: Participant,
+        supportsDTMF: Bool,
+        isStillLive: @Sendable () async -> Bool
+    ) async {
+        guard let uuid = reserveStartedCall(callId: callId) else { return }
+        
+        let handle = handleForCaller(remote)
+        let name = displayName(for: remote)
+        let action = CXStartCallAction(call: uuid, handle: handle)
+        action.isVideo = false
+        
+        do {
+            try await callController.request(CXTransaction(action: action))
+        } catch {
+            logger.warning("CallKit did not accept active call \(callId): \(error.localizedDescription)")
+            removeMapping(uuid: uuid)
+            return
+        }
+        
+        let update = CXCallUpdate()
+        update.remoteHandle = handle
+        update.localizedCallerName = name
+        update.hasVideo = false
+        update.supportsDTMF = supportsDTMF
+        update.supportsHolding = true
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        provider.reportCall(with: uuid, updated: update)
+        
+        let state = markStartedCallReady(uuid)
+        guard state.mapped, await isStillLive() else {
+            // Ended while the system was starting it.
+            logger.info("Active call \(callId) ended while being reported to CallKit")
+            provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+            removeMapping(uuid: uuid)
+            return
+        }
+        
+        logger.info("Active call reported to CallKit: \(callId)")
+        if state.connected {
+            provider.reportOutgoingCall(with: uuid, connectedAt: Date())
+        }
+    }
+    
+    /// Tells CallKit a call reported with `reportActiveCall` has connected,
+    /// which starts the call timer in the status bar.
+    func reportActiveCallConnected(callId: String) {
+        guard let uuid = uuidForCallId(callId) else { return }
+        if markStartedCallConnected(uuid) {
+            provider.reportOutgoingCall(with: uuid, connectedAt: Date())
+        }
+    }
+    
+    /// Mirrors a mute change made in the app onto the system call screen.
+    func syncMuted(callId: String, muted: Bool) {
+        guard let uuid = uuidForCallId(callId), updateMuted(uuid, muted: muted) else { return }
+        let action = CXSetMutedCallAction(call: uuid, muted: muted)
+        callController.request(CXTransaction(action: action)) { [logger] error in
+            if let error {
+                logger.debug("CallKit mute sync failed for \(callId): \(error.localizedDescription)")
+            }
+        }
+    }
+    
     // MARK: - Helpers
+    
+    private func displayName(for participant: Participant) -> String {
+        if !participant.name.isEmpty { return participant.name }
+        if !participant.phoneNumber.isEmpty { return participant.phoneNumber }
+        return participant.email
+    }
     
     private func handleForCaller(_ caller: Participant) -> CXHandle {
         if !caller.phoneNumber.isEmpty {
@@ -261,24 +401,36 @@ extension CallKitProvider: CXProviderDelegate {
         }
     }
     
+    func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        // Requested by `reportActiveCall`; the call itself is already being
+        // set up by the SDK, so there is nothing more to do here.
+        let uuid: UUID = action.callUUID
+        action.fulfill()
+        provider.reportOutgoingCall(with: uuid, startedConnectingAt: Date())
+    }
+    
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         let uuid: UUID = action.callUUID
         action.fulfill()
         
         logger.info("CallKit: user ended call \(uuid)")
         
+        // Read the mapping before removing it; the delegate runs later.
+        let callId = callIdForUUID(uuid)
+        let info = callInfoForUUID(uuid)
+        removeMapping(uuid: uuid)
+        
         let del = currentDelegate()
         Task {
-            await del?.callKitDidEndCall(uuid: uuid)
+            await del?.callKitDidEndCall(uuid: uuid, callId: callId, info: info)
         }
-        
-        removeMapping(uuid: uuid)
     }
     
     func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
         let uuid: UUID = action.callUUID
         let muted = action.isMuted
         action.fulfill()
+        _ = updateMuted(uuid, muted: muted)
         
         logger.info("CallKit: user \(muted ? "muted" : "unmuted") call \(uuid)")
         
