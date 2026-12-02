@@ -96,6 +96,11 @@ internal final class LiveKitRoomManager: NSObject {
 
     /// Observer token for `AVAudioSession.routeChangeNotification`.
     private var routeChangeObserver: NSObjectProtocol?
+
+    /// The built-in output to fall back to when a headset or Bluetooth device
+    /// goes away mid-call: the loudspeaker if the user last chose it,
+    /// otherwise the earpiece (what iOS does for a normal phone call).
+    private var prefersSpeakerOnBuiltIn = false
     
     /// Whether the room is currently connected.
     var isConnected: Bool {
@@ -173,6 +178,7 @@ internal final class LiveKitRoomManager: NSObject {
         stopObservingAudioRoute()
         isOnHold = false
         micEnabledAfterHold = true
+        prefersSpeakerOnBuiltIn = false
         guard room.connectionState != .disconnected else {
             logger.debug("LiveKit: disconnect called but already disconnected")
             return
@@ -349,20 +355,17 @@ internal final class LiveKitRoomManager: NSObject {
         do {
             switch route.id {
             case BuiltInRouteId.speaker:
-                AudioManager.shared.isSpeakerOutputPreferred = true
-                try session.setPreferredInput(nil)
-                try session.overrideOutputAudioPort(.speaker)
+                // Built-in mic + loudspeaker, even while a headset is still
+                // connected (QA: switch fully back to the phone's own devices).
+                try applyBuiltInRoute(speaker: true)
 
             case BuiltInRouteId.receiver:
                 guard Self.deviceHasEarpiece else {
                     throw Self.routeUnavailable(route)
                 }
-                AudioManager.shared.isSpeakerOutputPreferred = false
-                try session.overrideOutputAudioPort(.none)
-                // Pin the built-in mic, which also makes iOS leave a connected
+                // Pinning the built-in mic also makes iOS leave a connected
                 // headset and play through the earpiece.
-                let builtInMic = session.availableInputs?.first { $0.portType == .builtInMic }
-                try session.setPreferredInput(builtInMic)
+                try applyBuiltInRoute(speaker: false)
 
             default:
                 AudioManager.shared.isSpeakerOutputPreferred = false
@@ -386,6 +389,44 @@ internal final class LiveKitRoomManager: NSObject {
                 details: ["action": "setAudioRoute", "route": route.id],
                 underlyingError: error
             )
+        }
+    }
+
+    /// Routes call audio to the phone's own microphone and either the
+    /// loudspeaker or the earpiece, and remembers the choice for fallback.
+    private func applyBuiltInRoute(speaker: Bool) throws {
+        let session = AVAudioSession.sharedInstance()
+        AudioManager.shared.isSpeakerOutputPreferred = speaker
+        let builtInMic = session.availableInputs?.first { $0.portType == .builtInMic }
+        try session.setPreferredInput(builtInMic)
+        try session.overrideOutputAudioPort(speaker ? .speaker : .none)
+        prefersSpeakerOnBuiltIn = speaker
+    }
+
+    /// A headset or Bluetooth device in use was disconnected mid-call.
+    ///
+    /// iOS keeps the old preferred input (the AirPods' microphone), so the
+    /// call could lose its microphone, and the session's speaker default
+    /// moved audio to the loudspeaker (QA, 27 Nov). Move both back to the
+    /// phone's own devices and restart the microphone so capture resumes on
+    /// the built-in mic.
+    private func recoverAfterExternalDeviceRemoved() async {
+        do {
+            try applyBuiltInRoute(speaker: prefersSpeakerOnBuiltIn)
+            logger.info("Audio: external device removed, back to \(prefersSpeakerOnBuiltIn ? "speaker" : "earpiece") with built-in mic")
+        } catch {
+            logger.warning("Audio: could not restore built-in route: \(error.localizedDescription)")
+        }
+
+        // Restart capture only when the microphone should be live (not muted
+        // by the user, not on hold).
+        guard !isOnHold, room.localParticipant.isMicrophoneEnabled() else { return }
+        do {
+            try await room.localParticipant.setMicrophone(enabled: false)
+            try await room.localParticipant.setMicrophone(enabled: true)
+            logger.debug("Audio: microphone restarted on built-in mic")
+        } catch {
+            logger.warning("Audio: microphone restart failed: \(error.localizedDescription)")
         }
     }
 
@@ -433,9 +474,25 @@ internal final class LiveKitRoomManager: NSObject {
             forName: AVAudioSession.routeChangeNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            // Read what we need here; the notification itself is not Sendable.
+            let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let previous = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey]
+                as? AVAudioSessionRouteDescription
+            let externalPorts: Set<AVAudioSession.Port> = [
+                .bluetoothHFP, .bluetoothA2DP, .bluetoothLE,
+                .headphones, .headsetMic, .usbAudio, .carAudio, .lineOut, .lineIn
+            ]
+            let previousHadExternal = previous?.outputs.contains {
+                externalPorts.contains($0.portType)
+            } ?? false
+            let deviceRemoved = reasonRaw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue
+
             Task { @MainActor in
                 guard let self else { return }
+                if deviceRemoved && previousHadExternal {
+                    await self.recoverAfterExternalDeviceRemoved()
+                }
                 let current = self.currentAudioRoute()
                 await self.delegate?.roomManager(self, didReceiveEvent: .audioRouteChanged(current: current))
             }
@@ -462,8 +519,14 @@ internal final class LiveKitRoomManager: NSObject {
     /// applied as well so the change is immediate.
     func setSpeakerEnabled(_ enabled: Bool) throws {
         AudioManager.shared.isSpeakerOutputPreferred = enabled
+        prefersSpeakerOnBuiltIn = enabled
         let session = AVAudioSession.sharedInstance()
         do {
+            if enabled {
+                // Loudspeaker always pairs with the phone's own microphone.
+                let builtInMic = session.availableInputs?.first { $0.portType == .builtInMic }
+                try session.setPreferredInput(builtInMic)
+            }
             try session.overrideOutputAudioPort(enabled ? .speaker : .none)
             logger.debug("Audio: speaker \(enabled ? "on" : "off")")
         } catch {
