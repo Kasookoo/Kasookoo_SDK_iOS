@@ -499,7 +499,7 @@ internal final class ApiClient: @unchecked Sendable {
         if let bodyData = request.httpBody,
            let json = String(data: bodyData, encoding: .utf8),
            !json.isEmpty {
-            lines.append("   Body: \(json)")
+            lines.append("   Body: \(Self.redactSecrets(in: json))")
         }
         
         logger.debug(lines.joined(separator: "\n"))
@@ -521,7 +521,7 @@ internal final class ApiClient: @unchecked Sendable {
         
         let raw = String(data: data, encoding: .utf8)
         ?? "<non-UTF8 body, \(data.count) bytes>"
-        let body = raw.isEmpty ? "<empty>" : raw
+        let body = raw.isEmpty ? "<empty>" : Self.redactSecrets(in: raw)
         
         logger.debug("\(tag) \(icon) \(status) \(path) [reqId: \(requestId)]\n   Resp: \(body)")
         print("Log Response \(tag) \(icon) \(status) \(path) [reqId: \(requestId)]\n   Resp: \(body)")
@@ -551,8 +551,28 @@ internal final class ApiClient: @unchecked Sendable {
         )
     }
     
+    /// Masks secret values in a logged JSON body (session tokens, LiveKit
+    /// tokens, the publishable key, push tokens), so a debug log shared with
+    /// the team does not carry working credentials. Keeps the first and last
+    /// 4 characters so two values can still be told apart.
+    static func redactSecrets(in json: String) -> String {
+        let keys = "token|access_token|refresh_token|accessToken|caller_token|callee_token|callerToken|calleeToken|participant_token|publishable_key|device_token|fcm_token|password|secret|api_key"
+        guard let regex = try? NSRegularExpression(
+            pattern: "\"(\(keys))\"\\s*:\\s*\"([^\"]{9,})\""
+        ) else { return json }
+        let ns = json as NSString
+        var result = json
+        for match in regex.matches(in: json, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let key = ns.substring(with: match.range(at: 1))
+            let value = ns.substring(with: match.range(at: 2))
+            let masked = "\"\(key)\":\"\(value.prefix(4))…\(value.suffix(4))\""
+            result = (result as NSString).replacingCharacters(in: match.range, with: masked)
+        }
+        return result
+    }
+
     /// Masks obviously sensitive header values so a shared debug log can't leak a
-    /// full bearer token. Bodies are still logged in full — DEBUG only.
+    /// full bearer token.
     private func redactHeaderValue(key: String, value: String) -> String {
         let sensitive = ["authorization", "x-api-key", "cookie"]
         guard sensitive.contains(key.lowercased()) else { return value }
