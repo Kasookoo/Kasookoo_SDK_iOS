@@ -26,6 +26,7 @@ internal actor NotificationService: NotificationServicing {
     
     private weak var callService: CallService?
     private weak var sipService: SipService?
+    private var isObservingActiveCalls = false
     
     // MARK: - Init
     
@@ -49,6 +50,89 @@ internal actor NotificationService: NotificationServicing {
     func setServices(callService: CallService, sipService: SipService) {
         self.callService = callService
         self.sipService = sipService
+        observeActiveCalls()
+    }
+    
+    // MARK: - Active Calls in CallKit
+    
+    /// Reports outgoing calls, and incoming calls accepted in the app, to
+    /// CallKit so the call stays visible (status bar, lock screen, with mute
+    /// and end) after the user leaves the app. Mute changes made in the app
+    /// are mirrored to the system call screen.
+    private func observeActiveCalls() {
+        guard !isObservingActiveCalls else { return }
+        isObservingActiveCalls = true
+        
+        let names = [
+            // Not `sip.calling`: it is emitted under a temporary id that is
+            // replaced once the backend answers, so SIP calls are reported
+            // when they connect.
+            EventName.callRinging, EventName.callConnecting, EventName.callConnected,
+            EventName.sipConnected,
+            EventName.callMuted, EventName.callUnmuted
+        ]
+        for name in names {
+            _ = eventBus.subscribe(to: name) { [weak self] event in
+                guard let callId = event.string("callId") else { return }
+                let eventName = event.name
+                Task { await self?.handleActiveCallEvent(eventName, callId: callId) }
+            }
+        }
+    }
+    
+    private func handleActiveCallEvent(_ name: String, callId: String) async {
+        switch name {
+        case EventName.callMuted, EventName.callUnmuted:
+            callKitProvider?.syncMuted(callId: callId, muted: name == EventName.callMuted)
+            return
+        default:
+            break
+        }
+        
+        guard let call = await stateStore.getCall(callId),
+              call.state != .ending, !call.state.isTerminal else { return }
+        // Incoming calls still ringing are shown by the incoming-call UI.
+        if call.direction == .incoming && call.state == .ringing { return }
+        
+        if callKitProvider == nil {
+            await initializeCallKit()
+        }
+        guard let provider = callKitProvider else { return }
+        
+        if !provider.isReported(callId: callId) {
+            let remote = call.direction == .outgoing ? call.callee : call.caller
+            let store = stateStore
+            await provider.reportActiveCall(
+                callId: callId,
+                remote: remote,
+                supportsDTMF: call.isSip
+            ) {
+                guard let latest = await store.getCall(callId) else { return false }
+                return latest.state != .ending && !latest.state.isTerminal
+            }
+        }
+        
+        if let latest = await stateStore.getCall(callId), latest.state == .connected {
+            provider.reportActiveCallConnected(callId: callId)
+        }
+    }
+    
+    /// Ends a call from the system end button. Outgoing SIP calls belong to
+    /// `SipService`; every other call to `CallService`.
+    private func endActiveCall(callId: String) async {
+        guard let call = await stateStore.getCall(callId),
+              call.state != .ending, !call.state.isTerminal else { return }
+        do {
+            if call.isSip && call.direction == .outgoing {
+                try await sipService?.endCall(callId: callId)
+            } else if call.direction == .incoming && call.state == .ringing {
+                try await callService?.reject(callId: callId, reason: .declined)
+            } else {
+                try await callService?.end(callId: callId)
+            }
+        } catch {
+            logger.warning("Could not end call \(callId) from CallKit: \(error.localizedDescription)")
+        }
     }
     
     // MARK: - Incoming Call Handler
@@ -537,8 +621,8 @@ extension NotificationService: CallKitProviderDelegate {
         await processAnswer(uuid: uuid)
     }
     
-    nonisolated func callKitDidEndCall(uuid: UUID) async {
-        await processEnd(uuid: uuid)
+    nonisolated func callKitDidEndCall(uuid: UUID, callId: String?, info: IncomingCallInfo?) async {
+        await processEnd(uuid: uuid, callId: callId, info: info)
     }
     
     nonisolated func callKitDidSetMuted(uuid: UUID, muted: Bool) async {
@@ -585,7 +669,11 @@ extension NotificationService: CallKitProviderDelegate {
             return
         }
         do {
-            try await callService?.setMuted(muted, callId: callId)
+            if let call = await stateStore.getCall(callId), call.isSip, call.direction == .outgoing {
+                try await sipService?.setMuted(muted, callId: callId)
+            } else {
+                try await callService?.setMuted(muted, callId: callId)
+            }
         } catch {
             logger.warning("Could not apply CallKit mute to call \(callId): \(error.localizedDescription)")
         }
@@ -618,13 +706,16 @@ extension NotificationService: CallKitProviderDelegate {
         }
     }
     
-    private func processEnd(uuid: UUID) async {
-        guard let provider = callKitProvider else {
-            logger.warning("End received but CallKit not initialized: \(uuid)")
-            return
-        }
-        guard let info = provider.callInfo(for: uuid) else {
-            logger.warning("End received for unknown UUID: \(uuid)")
+    private func processEnd(uuid: UUID, callId: String?, info: IncomingCallInfo?) async {
+        // Calls reported by the SDK itself (outgoing, or accepted in the app),
+        // or incoming calls when the host registered no handler.
+        guard let info, let handler = _incomingCallHandler else {
+            guard let id = callId ?? info?.callId else {
+                logger.warning("End received for unknown UUID: \(uuid)")
+                return
+            }
+            logger.info("User ended call via CallKit: \(id)")
+            await endActiveCall(callId: id)
             return
         }
         
@@ -633,9 +724,9 @@ extension NotificationService: CallKitProviderDelegate {
         let currentState = await stateStore.getCall(info.callId)?.state
         
         if currentState == .ringing {
-            await _incomingCallHandler?.incomingCallDeclined(info)
+            await handler.incomingCallDeclined(info)
         } else {
-            await _incomingCallHandler?.incomingCallEnded(info)
+            await handler.incomingCallEnded(info)
         }
     }
 }

@@ -125,6 +125,18 @@ public protocol CallServicing: Sendable {
     /// Whether the call is on hold on this device.
     func isOnHold(callId: String) async -> Bool
 
+    /// Sends a keypad tone (DTMF) on a connected call.
+    ///
+    /// For incoming calls from a phone number (`CallInfo.isSip`), so the user
+    /// can answer IVR prompts. Outgoing phone-number calls use
+    /// `SipServicing.sendDTMF`. On an app-to-app call the tone has no listener.
+    ///
+    /// - Parameters:
+    ///   - digit: A single character: `0`–`9`, `*`, or `#`.
+    ///   - callId: The ID of the call.
+    /// - Throws: `KasookooError.callFailed` if the call is not connected or the digit is invalid.
+    func sendDTMF(_ digit: String, callId: String) async throws
+
     // MARK: - State
 
     /// Returns the currently active call, if any.
