@@ -164,8 +164,30 @@ internal actor CallService: CallServicing {
             // room with a published microphone behind.
             try await requireStillLive(activeCallId)
             
-            // 4. Transition to connecting (waiting for callee to join)
-            callInfo = try await transitionState(callId: activeCallId, to: .connecting) ?? callInfo
+            // 4. Waiting for the callee to join. The callee is rung as soon as
+            //    the tokens are issued, so they can answer while we are still
+            //    connecting:
+            //    - If they joined during our connect, the join event has
+            //      already moved the call to `connected`. Moving it back to
+            //      `connecting` was an invalid transition, which failed the
+            //      call and disconnected it right after it was answered.
+            //    - If they were already in the room when we arrived, LiveKit
+            //      sends no join event at all, so check the room directly.
+            if let current = await stateStore.getCall(activeCallId), current.state == .connected {
+                callInfo = current
+            } else {
+                do {
+                    callInfo = try await transitionState(callId: activeCallId, to: .connecting) ?? callInfo
+                } catch {
+                    // The join event won the race between the check and here.
+                    guard let current = await stateStore.getCall(activeCallId),
+                          current.state == .connected else { throw error }
+                    callInfo = current
+                }
+                if callInfo.state == .connecting, await roomManager.hasRemoteParticipants {
+                    callInfo = try await transitionState(callId: activeCallId, to: .connected) ?? callInfo
+                }
+            }
             
             return callInfo
             
