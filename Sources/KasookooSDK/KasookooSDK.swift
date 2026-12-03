@@ -490,6 +490,13 @@ public final class KasookooSDK: @unchecked Sendable {
         }
     }
     
+    /// The user directory. Use to list the organization's users by role.
+    public var users: UsersServicing {
+        get throws {
+            try requireAssembled().container.resolve(UsersServicing.self)
+        }
+    }
+    
     /// The SIP service. Use for PSTN (regular phone number) calls.
     public var sip: SipServicing {
         get throws {
