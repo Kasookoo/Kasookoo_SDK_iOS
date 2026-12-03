@@ -153,7 +153,8 @@ internal enum SDKBuilder {
             telemetry: telemetry
         )
         let moduleRegistry = SDKModuleRegistry(modules: [
-            MessagingModule()
+            MessagingModule(),
+            UsersModule()
         ])
         await moduleRegistry.configureAll(context: moduleContext, pushRouter: pushRouter)
         
