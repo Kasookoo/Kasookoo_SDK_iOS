@@ -110,4 +110,26 @@ public protocol MessagingServicing: Sendable {
     
     /// Returns the total unread message count for the current user.
     func getUnreadCount() async throws -> Int
+    
+    // MARK: - Deleting
+    
+    /// Deletes a single message.
+    ///
+    /// The backend scopes the delete to the requesting user, so the effect
+    /// depends on who sent the message:
+    ///
+    /// - A message **you sent** is removed for **both** participants.
+    /// - A message **you received** is removed **only for you**; the sender
+    ///   keeps their copy.
+    ///
+    /// Callers do not branch on this — send the same call either way and, if
+    /// the wording matters (a confirmation prompt, say), decide it from
+    /// `Message.isOutgoing`.
+    ///
+    /// Emits `message.deleted`.
+    ///
+    /// - Parameter messageId: The identifier of the message to delete (`Message.id`).
+    /// - Throws: `KasookooError.configInvalid` if `messageId` is empty or no user
+    ///   has been identified, or a networking error if the request fails.
+    func deleteMessage(messageId: String) async throws
 }

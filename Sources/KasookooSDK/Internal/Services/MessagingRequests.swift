@@ -68,6 +68,22 @@ internal enum MessagingRequests {
         APIRequest(path: "/api/v1/messaging/mark-read", method: .post, timeout: .messaging, isRepeatable: true)
     }
 
+    /// `DELETE /api/v1/messaging/messages/{message_id}?user_id=`
+    ///
+    /// The backend decides the scope from `user_id`: deleting a message you sent
+    /// removes it for both participants, while deleting one you received only
+    /// hides it for you. The client calls this the same way in both cases.
+    static func deleteMessage(userId: String, messageId: String) -> APIRequest {
+        let encoded = messageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? messageId
+        var components = URLComponents()
+        components.path = "/api/v1/messaging/messages/\(encoded)"
+        components.queryItems = [
+            URLQueryItem(name: "user_id", value: "\(userId)")
+        ]
+        let path = components.string ?? "/api/v1/messaging/messages/\(encoded)"
+        return APIRequest(path: path, method: .delete, timeout: .messaging)
+    }
+
     /// `GET /api/v1/messaging/unread-count`
     static var unreadCount: APIRequest {
         APIRequest(path: "/api/v1/messaging/unread-count", method: .get, timeout: .messaging)

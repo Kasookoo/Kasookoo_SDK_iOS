@@ -230,8 +230,52 @@ internal actor SipService: SipServicing {
                 )
             }
             
+            // The PSTN bridge can already be in the room by the time we get
+            // here. The backend dials out in step 1 and we join in step 2, so a
+            // destination that answers at once is in the room before us —
+            // common on a support line whose IVR picks up immediately. LiveKit
+            // lists participants who were already there in `remoteParticipants`
+            // and does NOT call `participantDidConnect` for them, so waiting
+            // for `.remoteParticipantJoined` alone left such a call in
+            // `.connecting` for good: no `sip.connected`, while audio was
+            // already flowing. The host app then kept the keypad, hold and
+            // audio-route controls disabled, and `sendDTMF` was refused for
+            // being in the wrong state. Same fix as CallService.
+            //
+            // The transition is decided inside the store's transform, so a
+            // `participantDidConnect` that wins the race connects the call
+            // exactly once and only the winner emits `sip.connected`.
+            if await roomManager.hasRemoteParticipants {
+                var connectedHere = false
+                let connected = await stateStore.updateCall(activeCallId) { existing in
+                    guard existing.state == .connecting else { return existing }
+                    connectedHere = true
+                    return CallInfo(
+                        id: existing.id,
+                        roomName: existing.roomName,
+                        caller: existing.caller,
+                        callee: existing.callee,
+                        state: .connected,
+                        direction: existing.direction,
+                        createdAt: existing.createdAt,
+                        connectedAt: existing.connectedAt ?? Date(),
+                        isRecording: existing.isRecording,
+                        isPushNotification: existing.isPushNotification,
+                        isSip: true
+                    )
+                }
+                if connectedHere, let connected {
+                    await emitSipEvent(EventName.sipConnected, callInfo: connected)
+                    logger.info("SIP call connected (PSTN bridge was already in the room): \(activeCallId)")
+                }
+            }
+
             let updated = await stateStore.getCall(activeCallId) ?? callInfo
-            logger.info("SIP call connecting (in room, awaiting PSTN answer): \(activeCallId)")
+            if updated.state == .connected {
+                logger.info("SIP call in room, already connected: \(activeCallId)")
+            } else {
+                logger.info("SIP call connecting (in room, awaiting PSTN answer): \(activeCallId)")
+            }
             return updated
             
         } catch {

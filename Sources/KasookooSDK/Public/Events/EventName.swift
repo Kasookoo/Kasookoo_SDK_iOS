@@ -116,6 +116,9 @@ public enum EventName {
     /// Emitted when a message has been read by the recipient.
     public static let messageRead = "message.read"
     
+    /// Emitted when a message has been deleted.
+    public static let messageDeleted = "message.deleted"
+    
     /// Emitted when a conversation's metadata changes (new message, read status, etc.).
     public static let conversationUpdated = "conversation.updated"
     
