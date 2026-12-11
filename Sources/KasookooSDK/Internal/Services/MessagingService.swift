@@ -514,6 +514,48 @@ internal actor MessagingService: MessagingServicing {
         await eventBus.emit(event)
     }
     
+    // MARK: - MessagingServicing: deleteMessage
+    
+    func deleteMessage(messageId: String) async throws {
+        guard config.features.messaging else {
+            throw KasookooError.messageSendFailed(
+                message: "Messaging is disabled.",
+                retryable: false
+            )
+        }
+        
+        guard !messageId.trimmingCharacters(in: .whitespaces).isEmpty else {
+            throw KasookooError.configInvalid("messageId cannot be empty")
+        }
+        
+        guard let currentUserId = await stateStore.currentUserId else {
+            throw KasookooError.configInvalid(
+                "Cannot delete a message without an identified user. Call identify() first."
+            )
+        }
+        
+        logger.debug("Deleting message: \(messageId)")
+        
+        try await apiClient.sendVoid(
+            apiRequest: MessagingRequests.deleteMessage(
+                userId: currentUserId,
+                messageId: messageId
+            ),
+            retryPolicy: .default
+        )
+        
+        // Emit message.deleted event
+        let event = SDKEvent(
+            name: EventName.messageDeleted,
+            organizationId: config.organizationId,
+            userEmail: await stateStore.currentUserEmail(),
+            data: [
+                "messageId": .string(messageId)
+            ]
+        )
+        await eventBus.emit(event)
+    }
+    
     // MARK: - MessagingServicing: getUnreadCount
     
     func getUnreadCount() async throws -> Int {
